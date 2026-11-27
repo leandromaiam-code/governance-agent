@@ -1,0 +1,39 @@
+governance-agent License
+
+Copyright (c) 2026 Leandro Maia. All rights reserved.
+
+This license covers the files of this skill: SKILL.md, the Portuguese guide
+(guia-pt.md), the README and any other file distributed with it (the
+"Skill").
+
+1. What you may do
+   - Use the Skill, including in commercial projects of your own or of your
+     company.
+   - Modify the Skill for your own use or your company's internal use.
+
+2. What you may not do
+   - Sell, resell, sublicense, rent or give away the Skill, original or
+     modified.
+   - Redistribute or publish the Skill, original or modified, on its own or
+     as part of a bundle, pack or product, in any marketplace, store,
+     repository, website or other channel.
+
+3. What you create with the Skill
+   Documents and code you produce by using the Skill (for example
+   docs/GOVERNANCE.md, docs/GOVERNANCA.md, governance/rules.json, the
+   migration and the gate in your project) belong to you. This license
+   places no restriction on them.
+
+4. No warranty
+   THE SKILL IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+   AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SKILL OR THE USE OF IT.
+
+5. Termination
+   If you break these terms, your permission to use the Skill ends
+   automatically.
+
+Contact: leandro@veriddan.com
