@@ -1,8 +1,10 @@
 # governance-agent em português: definir a regra e implantar a porta
 
-Use este guia quando a conversa for em português. O método é o mesmo do `SKILL.md`. Os blocos de código (JSON, SQL e TypeScript) ficam só no `SKILL.md`, nas seções 1.7, 2.1 e 2.2, e são os mesmos nos dois idiomas. Nomes de campos, tabelas e códigos de nível ficam sempre em inglês, para existir uma implementação só. O documento final em português é `docs/GOVERNANCA.md`.
+Use este guia quando a conversa for em português. O método é o mesmo do `SKILL.md`. Os blocos de código ficam só no `SKILL.md` e valem nos dois idiomas: o `rg` (seção 1.1), os exemplos de JSON (1.7), a migração SQL (2.1), a porta em TypeScript, o exemplo de uso e as consultas de referência (2.2). Nomes de campos, tabelas e códigos de nível ficam sempre em inglês, para existir uma implementação só. O documento final em português é `docs/GOVERNANCA.md`.
 
 O trabalho está na **definição**. O código da porta é pequeno e sempre igual. Por isso a ordem é fixa: primeiro o onboarding produz as regras, depois a implantação lê essas regras. Spec ou código sem regra não passa.
+
+A skill tem três partes: o onboarding (Parte 1), a porta no código (Parte 2) e a revisão de uma spec ou PR contra as regras (Parte 3).
 
 A definição tem **duas camadas**:
 
@@ -45,16 +47,17 @@ Uma ação não tem um nível só: tem **alçadas**, faixas em ordem crescente d
 
 | Campo | O que é | Exemplo |
 |---|---|---|
-| `up_to` | teto da faixa na medida (centavos, quantidade). A última faixa não tem teto | `500000` (R$ 5.000,00) |
+| `up_to` | teto da faixa na medida (centavos, quantidade), inclusive. A última faixa não tem teto, e só ela | `500000` (R$ 5.000,00) |
 | `level` | um dos 4 níveis | `approve_then_do` |
 | `approvers` | papéis que podem aprovar (qualquer um deles) | `["role:manager", "role:ceo"]` |
+| `required_roles` | papéis que precisam estar entre as pessoas que aprovaram | `["role:ceo"]` |
 | `min_approvals` | quantas pessoas diferentes precisam aprovar | `2` |
 | `inform` | papéis avisados depois de executar (também em `approve_then_do`) | `["role:finance"]` |
 | `on_expire` | o que acontece se ninguém aprova no prazo: `deny` (padrão) ou `escalate` para os aprovadores da faixa seguinte | `escalate` |
 
 A **medida** e o **período** são da ação:
-- `measure`: `amount_cents`, `quantity`, `recipients` ou nenhuma (ação sem medida tem uma faixa só).
-- `per`: `request` (só o pedido atual) ou `day` / `week` / `month` (soma do executado no período + o pedido atual, lida do registro). Com `per: month`, dez pagamentos de R$ 1.000 contam como R$ 10.000.
+- `measure`: `amount_cents`, `quantity`, `recipients` (número de destinatários, inteiro) ou nenhuma. Ação sem medida tem exatamente uma faixa.
+- `per`: `request` (só o pedido atual) ou `day` / `week` / `month` (soma dos pedidos liberados no período + o atual, lida do registro). Com `per: month`, dez pagamentos de R$ 1.000 contam como R$ 10.000.
 
 Exemplo de alçadas de `pay_supplier`:
 
@@ -63,37 +66,40 @@ Exemplo de alçadas de `pay_supplier`:
 | até R$ 1.000 | faz e informa | — | — | financeiro (resumo diário) |
 | até R$ 10.000 | pede aprovação e faz | gerente ou CEO | 1 | financeiro |
 | até R$ 100.000 | pede aprovação e faz | CEO | 1 | financeiro, sócios |
-| acima | pede aprovação e faz | CEO e sócio | 2 | financeiro, sócios |
+| acima | pede aprovação e faz | CEO + um sócio (CEO obrigatório) | 2 | financeiro, sócios |
 
-**Piso do produto:** em `rules.json`, cada ação pode ter `min_level` (o cliente não configura nada abaixo dele) e o produto tem `never_global` (sempre `never_do`, nenhum cliente libera). Ordem do mais solto ao mais restrito: `do` < `do_and_inform` < `approve_then_do` < `never_do`.
+**Piso do produto** (no `rules.json`, por ação), o que nenhum cliente afrouxa:
+- `min_level`: nenhuma faixa de nenhum cliente abaixo deste nível. Ordem do mais solto ao mais restrito: `do` < `do_and_inform` < `approve_then_do` < `never_do`.
+- `floor`: piso por valor. Cada item `{ "from", "min_level", "min_approvals" }` diz que, a partir daquele valor medido, toda faixa de todo cliente tem no mínimo aquele nível e, se pede aprovação, no mínimo aquele número de aprovações. Ex.: acima de R$ 100.000,00, sempre dois aprovadores, seja qual for a configuração do cliente.
+- `never_global` (do produto inteiro): ações que são sempre `never_do`; nenhum cliente libera. Aqui entram só nomes de ação (ex. `delete_customer_data`). Princípios que não são ação, como "segredo nunca no git" ou "IA nunca calcula valor", ficam nas regras do projeto e na Parte 2, não aqui.
 
 ### 1.4 Onde aprovar e onde ser informado (por cliente)
 
 Separação fixa: **o lugar onde se aprova é uma tela autenticada; os canais só chamam a pessoa até lá.**
-- A aprovação é um clique numa tela com sessão do aprovador e papel conferido no servidor, que grava a linha `approved`. Nunca vale "SIM" respondido no WhatsApp ou no e-mail, nem link que aprova sozinho: o link só abre a tela.
+- A aprovação é um clique numa tela com a sessão do próprio aprovador e o papel conferido no servidor, que grava a linha `approved`. Nunca vale "SIM" respondido no WhatsApp ou no e-mail, nem link que aprova sozinho: o link só abre a tela.
 - O aviso nunca pede ação; se pede, é aprovação.
 
-Cada cliente escolhe as próprias opções. O produto define só quais opções oferece e o padrão.
+Cada cliente escolhe as próprias opções. O produto define só quais opções oferece (`client_defaults.options` no `rules.json`) e o padrão.
 
 **Onde aprovar** (o cliente escolhe um; pode mudar por ação):
 
 | Opção | Código | Observação |
 |---|---|---|
 | Tela Aprovações do produto | `product` | padrão de produto com clientes; fila de pedidos com o que será feito, valor, quem pediu, faixa e prazo |
-| Painel interno do dono | `internal` | quando o produto é usado só pela equipe do próprio dono e as decisões já vão para um painel interno; a resposta do painel chama o endpoint de aprovação do produto |
-| Sistema do próprio cliente | `external` | quando o cliente aprova no sistema dele (ERP, portal): o produto expõe `POST /governance/approve` autenticado para esse sistema chamar; a conferência de papel continua no servidor do produto |
+| Painel interno do dono | `internal` | só quando o produto é usado apenas pela equipe do próprio dono e as decisões já vão para um back-office ou ferramenta interna que ele usa; o card de lá chama o endpoint de aprovação do produto como o aprovador. Não é oferecido a clientes de fora, por isso não aparece em `options` nem na pergunta C4 de um produto com clientes |
+| Sistema do próprio cliente | `external` | quando o cliente aprova no sistema dele (ERP, portal): o produto expõe `POST /governance/approve` autenticado, que esse sistema chama com o token do próprio aprovador (login por usuário ou OAuth delegado), nunca com uma credencial de serviço que aprova em nome de outro; a conferência de papel continua no servidor do produto |
 
 **Como chamar cada papel** (o cliente escolhe por papel; cada pessoa pode restringir nas configurações dela, dentro do que o cliente liberou):
 
 | Canal | Código | Observação |
 |---|---|---|
 | Notificação push | `push` | web push do produto |
-| Selo na tela | `badge` | contador de pendentes no menu; sempre ligado |
+| Selo na tela | `badge` | contador de pendentes no menu; sempre ligado (o código acrescenta) |
 | E-mail | `email` | só resumo + link para a tela |
 | WhatsApp | `whatsapp` | só resumo + link |
 | Slack / Teams | `slack`, `teams` | webhook do cliente; só resumo + link |
 
-**Lembrete e prazo** (por cliente, pode mudar por ação): lembrete em `remind_hours` (padrão: metade do prazo), pelos mesmos canais; vencido `expire_hours` (padrão 48 h), aplica o `on_expire` da faixa e avisa quem pediu. Nada roda por omissão.
+**Lembrete e prazo** (por cliente, pode mudar por ação): lembrete em `remind_hours` (padrão: metade do prazo), pelos mesmos canais; vencido `expire_hours` (padrão 48 h), aplica o `on_expire` da faixa e avisa quem pediu. O vencimento nunca aprova nada.
 
 **Onde e quando é informado** (por cliente, por ação ou por papel):
 
@@ -104,6 +110,8 @@ Cada cliente escolhe as próprias opções. O produto define só quais opções 
 | Resumo semanal | `weekly_digest` | rotina |
 
 Onde: os mesmos canais da tabela de chamada (`push`, `email`, `whatsapp`, `slack`, `teams`) mais `product` (tela de atividade).
+
+Precedência, da primeira para a última: regra do cliente para a ação, regra do cliente para o papel, regra do produto para a ação, regra do produto para o papel, padrão do cliente, padrão do produto. Assim, um cliente que só muda o padrão dele não perde sem perceber uma regra do produto por ação (ex.: pagamento avisado na hora).
 
 Falha de execução ou de aviso não é aviso: vai para o log de erros / alertas, nunca para a fila de aprovação.
 
@@ -121,18 +129,18 @@ Monte **uma única** pergunta com a tabela do inventário já preenchida e uma p
 |---|---|---|
 | A1 | A lista de ações está completa? Falta alguma que o produto vai ter? | falta `refund_payment` |
 | A2 | Qual a medida de cada ação e em que período ela soma? | pagamento: valor em centavos, soma no mês |
-| A3 | Qual o piso (`min_level`) que nenhum cliente pode afrouxar? | mensagem a cliente final: no mínimo pede aprovação |
-| A4 | O que nunca acontece, em nenhum cliente (`never_global`)? | apagar dado; cruzar dados de clientes; IA calcular valor |
+| A3 | Qual o piso que nenhum cliente pode afrouxar (`min_level` e `floor` por valor)? | mensagem a cliente final: no mínimo pede aprovação; pagamento acima de R$ 100 mil: sempre 2 aprovadores |
+| A4 | Quais ações nunca acontecem, em nenhum cliente (`never_global`)? | `delete_customer_data`, `export_all_tenants` |
 
 **B. Alçadas padrão** (para cada ação com medida)
 
 | # | Pergunta | Exemplo de resposta |
 |---|---|---|
-| B1 | Quais as faixas e o nível de cada uma? | até R$ 1 mil faz e informa; até R$ 10 mil pede aprovação; acima pede aprovação de dois |
-| B2 | Em cada faixa, quais papéis aprovam e quantos precisam aprovar? | até R$ 100 mil: CEO, 1; acima: CEO e sócio, 2 |
+| B1 | Quais as faixas e o nível de cada uma? | até R$ 1 mil faz e informa; até R$ 10 mil pede aprovação; acima pede aprovação de duas pessoas |
+| B2 | Em cada faixa, quais papéis aprovam, quais são obrigatórios e quantos precisam aprovar? | até R$ 100 mil: CEO, 1; acima: CEO + um sócio, 2 |
 | B3 | Em cada faixa, quem é informado? | financeiro sempre; sócios acima de R$ 10 mil |
 | B4 | Se ninguém aprovar no prazo: nega ou sobe para a faixa seguinte? | sobe |
-| B5 | O que fica registrado como prova? | quem pediu, faixa, nível, decisão, aprovadores, hora |
+| B5 | O que mais precisa ficar registrado como prova, além de quem pediu, faixa, nível, decisão, aprovadores e hora? | o id do fornecedor |
 
 ### 1.6 Perguntas da camada cliente (com o admin de cada cliente)
 
@@ -143,12 +151,12 @@ Mesma regra: uma rodada, com o padrão do produto já preenchido. Pode ser feita
 | C1 | Quais ações o cliente usa? (desligar uma = `never_do` para ele) | não usa mensagem por WhatsApp |
 | C2 | Os valores das faixas servem? (só dentro do piso) | aprovação a partir de R$ 5 mil, não R$ 1 mil |
 | C3 | Quem ocupa cada papel? (pessoas do cliente; no código, papel, nunca nome) | CEO = pessoa A; sócios = pessoas A e B; financeiro = pessoa C |
-| C4 | Onde aprova? (`product`, `external`) | na tela do produto |
+| C4 | Onde aprova? (as opções que o produto oferece, ex. `product`, `external`) | na tela do produto |
 | C5 | Como chamar cada papel? | CEO por WhatsApp e push; financeiro por e-mail |
 | C6 | Onde e quando cada papel é informado, por ação? | pagamentos na hora por push; resto no resumo diário por e-mail |
 | C7 | Prazo para aprovar e lembrete? | 24 h, lembrete em 8 h |
 
-Ao gravar, a porta confere cada faixa contra o piso do produto; o que ficar abaixo é recusado na hora, com o motivo.
+Ao gravar, o `validateClientConfig` (Parte 2) confere a configuração contra o piso e as opções do produto; o que ficar abaixo do piso ou não for oferecido é recusado na hora, com o motivo.
 
 Regras para as propostas:
 - Faixas, valores, aprovadores e canais são decisão do dono do produto ou do cliente. O agente só sugere; nenhuma faixa entra sem a resposta dele.
@@ -161,8 +169,8 @@ Regras para as propostas:
 
 **Camada produto**, por pull request no repositório do produto:
 - `docs/GOVERNANCA.md` — as tabelas finais, legíveis, com a data e quem aprovou.
-- `governance/rules.json` no formato do exemplo da seção 1.7 do `SKILL.md`.
-- Cada ação vira uma regra numerada, com dono, nas regras do projeto (por exemplo no `CLAUDE.md` ou em `docs/REGRAS.md`), para qualquer agente ou revisor conferir. Ex.: `GOV-PAY-SUPPLIER: faixas por valor somado no mês, piso faz e informa; aprovadores e valores vêm da governance_config do cliente; nunca executa antes das aprovações da faixa`.
+- `governance/rules.json` no formato do primeiro exemplo da seção 1.7 do `SKILL.md`.
+- Cada ação vira uma regra com código (`GOV-<AÇÃO>`) e um responsável, nas regras do projeto (por exemplo no `CLAUDE.md` ou em `docs/REGRAS.md`), para qualquer agente ou revisor conferir. Ex.: `GOV-PAY-SUPPLIER: faixas por valor somado no mês, piso faz e informa, dois aprovadores acima de R$ 100 mil; aprovadores e valores vêm da governance_config do cliente; nunca executa antes das aprovações da faixa`.
 
 **Camada cliente**: uma linha nova em `governance_config`, com `approved_by` = o admin que confirmou, no formato do segundo exemplo da seção 1.7 do `SKILL.md`. Só entra o que muda em relação ao padrão do produto.
 
@@ -172,57 +180,113 @@ Quem ocupa cada papel fica na tabela de usuários/papéis do próprio produto (p
 
 Uma porta só, chamada **imediatamente antes** de cada ação do inventário. Nenhuma ação do `rules.json` pode ser chamada por outro caminho (inclusive as de nível `do`, para ficar no registro).
 
-- **Banco:** a migração aditiva da seção 2.1 do `SKILL.md` (Postgres com RLS): `governance_decisions` (registro de decisões, só inserção) e `governance_config` (configuração por cliente, só inserção; vale a linha mais recente). Os gatilhos `BEFORE TRUNCATE` são proteção; uma checagem automática de "nunca apagar" pode acusá-los por causa da palavra TRUNCATE, e isso é falso positivo. O schema vem de variável de ambiente, nunca fixo. Mudar a configuração de um cliente é sempre uma linha nova.
-- **Porta:** o TypeScript da seção 2.2 do `SKILL.md` (`effectiveRule`, `clientChannels`, `gate`) e o exemplo de uso na linha anterior à ação.
+### 2.1 Banco
+
+A migração aditiva da seção 2.1 do `SKILL.md`, escrita para Supabase (Postgres 15+), com a troca indicada no próprio arquivo para Postgres puro:
+- `governance_decisions`: registro de decisões, só inserção.
+- `governance_config`: configuração por cliente, só inserção; vale a linha mais recente.
+- Índices únicos: uma execução por pedido e um voto por pessoa.
+- RLS de leitura por tenant.
+- Gatilhos que bloqueiam UPDATE, DELETE e TRUNCATE.
+- Hash encadeado feito pelo próprio banco, com `governance_verify` para conferir a cadeia.
+
+O `<schema>` é trocado pela ferramenta de migração ou pelo template. O código da aplicação lê o mesmo nome da configuração dele (ex. `<PRODUCT>_DB_SCHEMA`), nunca fixo. Mudar a configuração de um cliente é sempre uma linha nova.
+
+Se o seu linter ou revisor acusar `TRUNCATE` ou `DELETE`, os gatilhos são de proteção (bloqueiam essas operações); marque como exceção.
+
+### 2.2 A porta
+
+O TypeScript da seção 2.2 do `SKILL.md` (zod 3 ou 4): `effectiveRule`, `validateClientConfig`, `clientChannels`, `gate` e `expire`, mais o exemplo de uso na linha anterior à ação e as consultas de referência para as dependências (`deps`). Em outra stack, mantenha os mesmos passos e conferências.
 
 Pontos obrigatórios:
-- **Idempotência:** `requestId` estável; a mesma ação executada duas vezes é recusada se já há `executed` para o mesmo `requestId`. `openApproval` não duplica o pedido da mesma faixa.
-- **Alçada:** as faixas são as do onboarding (produto e cliente); o código só enquadra o pedido numa delas pela medida (somada no período quando `per` não é `request`). A faixa aplicada e o valor medido ficam na linha do registro.
-- **Vários aprovadores:** cada aprovação é uma linha `approved` com um aprovador. Contam só pessoas distintas, com um dos papéis da faixa, do mesmo tenant, diferentes de quem pediu. Uma recusa (`rejected`) encerra o pedido.
-- **Configuração do cliente:** lida da linha mais recente de `governance_config` do tenant. Gravar config nova passa por `effectiveRule` para cada ação (recusa faixa abaixo do piso, fora de ordem ou sem aprovador). Pedido já aberto continua com a faixa e os aprovadores do momento em que abriu.
-- **Faz e informa / informados da faixa:** o aviso sai depois da execução, com o resultado, para cada papel de `inform`, no canal e no momento que o cliente escolheu para aquela ação. Falha no aviso não desfaz a ação: vira linha de registro e alerta.
+- **Idempotência:** `requestId` estável, enviado também ao provedor como chave de idempotência. A porta recusa pedido que já tem linha `executed`, e o índice único `governance_one_execution` recusa no banco, mesmo com concorrência.
+- **Trava:** a porta roda numa transação com `pg_advisory_xact_lock` por tenant e ação (`withLock`), para dois pedidos simultâneos não lerem a soma do período antes de um deles ser gravado.
+- **Alçada:** as faixas são as do onboarding (produto e cliente); o código só enquadra o pedido numa delas pela medida. A faixa aplicada, o valor medido e o valor do próprio pedido ficam na linha do registro. A soma do período junta o `request_value` dos pedidos liberados no período, uma vez por pedido, sem os que falharam.
+- **Pedido aberto:** aberto (ou escalado), o pedido fica com aquela faixa e os aprovadores dela (`band_snapshot`), mesmo que o cliente mude a configuração ou a soma do período mude. Pedido `rejected` ou `expired` é final: chamar a porta de novo dá `denied`; nova tentativa precisa de novo `requestId`.
+- **Vários aprovadores:** cada aprovação é uma linha `approved` com um aprovador, gravada pelo endpoint de aprovação. Contam só pessoas distintas, com um dos papéis da faixa, do mesmo tenant, diferentes de quem pediu; todo papel de `required_roles` precisa estar entre elas. Uma recusa (`rejected`) encerra o pedido.
+- **Configuração do cliente:** lida da linha mais recente de `governance_config` do tenant. Gravar config nova passa por `validateClientConfig`, que recusa: campo ou ação desconhecidos, faixa abaixo do piso ou fora de ordem, aprovação sem aprovador, lugar ou canal que o produto não oferece.
+- **Faz e informa / informados da faixa:** o aviso sai depois da execução, com o resultado, para cada papel de `inform`, no canal e no momento que o cliente escolheu. Falha no aviso não desfaz a ação: vira alerta.
 - **Aprovação:** `awaiting_approval` abre o pedido no `approval.where` do cliente e chama cada papel de `approvers` pelos canais que o cliente definiu para esse papel (ver 1.4).
-  - `product`: tela **Aprovações** = pedidos com `awaiting_approval` sem decisão final depois (consulta em `governance_decisions`, sem tabela nova), mostrando faixa, valor e quantas aprovações faltam. Botões Aprovar / Recusar.
-  - `internal`: card no painel interno do dono mostrando exatamente o que será feito; a resposta do card chama o endpoint de aprovação do produto.
-  - `external`: o sistema do cliente chama o mesmo endpoint, autenticado como o aprovador.
-  - Endpoint único `POST /governance/approve` (e `/reject`): exige sessão, confere no servidor que o usuário tem um papel da faixa no mesmo tenant, que não é quem pediu, que ainda não aprovou este pedido e que o pedido ainda está aguardando; grava `approved` (ou `rejected`).
+  - `product`: tela **Aprovações** = pedidos cujo último estado é `awaiting_approval` ou `escalated` (última consulta de referência), mostrando faixa, valor, quantas aprovações e quais papéis obrigatórios faltam. Botões Aprovar / Recusar.
+  - `internal`: card na ferramenta interna do dono mostrando exatamente o que será feito; o card chama o endpoint de aprovação como o aprovador.
+  - `external`: o sistema do cliente chama o mesmo endpoint com o token do próprio aprovador.
+  - Endpoint único `POST /governance/approve` (e `/reject`). Exige a sessão do aprovador e confere no servidor:
+    - que o usuário tem um papel da faixa no mesmo tenant;
+    - que não é quem pediu;
+    - que ainda não votou neste pedido;
+    - que o pedido ainda está aguardando, sem ter vencido.
+
+    Grava `approved` (ou `rejected`) com a faixa, o aprovador e `data.role`.
   - E-mail, WhatsApp, Slack e Teams levam só o resumo e o link da tela; o link não aprova.
   - A ação só roda numa nova chamada da porta, que agora encontra as aprovações suficientes.
-- **Lembrete e expiração:** uma rotina agendada reenvia o chamado em `remind_hours` e, além de `expire_hours`, aplica o `on_expire` da faixa: `deny` grava `expired` e avisa quem pediu; `escalate` grava `escalated` e abre o pedido para os aprovadores da faixa seguinte (na última faixa, escalar = negar). Nada é apagado e nada roda por omissão.
+- **Lembrete e expiração:** uma rotina agendada reenvia o chamado em `remind_hours` e, passado `expire_hours`, chama `expire` para o pedido.
+  - `deny`: grava `expired` e avisa quem pediu.
+  - `escalate`: grava `escalated` com a faixa seguinte congelada e abre o pedido para os aprovadores dela.
+  - Sem faixa seguinte, ou se a seguinte não é de aprovação, escalar = negar.
+  - Nada é apagado, e o vencimento nunca aprova.
 - **Resumos:** `daily_digest` / `weekly_digest` são lidos do registro (`decision='executed'` no período, por papel informado) por quem monta o resumo, sem fila separada.
-- **Hash encadeado:** `hash = sha256(prev_hash + json da linha)` por tenant, calculado no servidor dentro de uma transação com lock por tenant.
+- **Hash encadeado:** calculado pelo gatilho do banco (`governance_chain`), por tenant, com trava; `governance_verify(tenant)` devolve as linhas em que a cadeia quebrou.
 - **Agente de IA:** o agente nunca chama o provedor direto; a ferramenta que ele recebe é a função já com a porta. IA pode redigir o texto, não decide valor, faixa nem aprovação.
+- **Uma saída só:** todos os SDKs de provedor são importados num único módulo, e uma regra de lint (ex. `no-restricted-imports`) proíbe importá-los em outro lugar.
 
-### Testes que a PR precisa ter
+### 2.3 Testes que a PR precisa ter
 
-1. Ação sem regra em `rules.json` lança erro.
+Rode contra um Postgres de verdade (banco de teste ou embutido), não só com mocks, para testar também os índices, os gatilhos e a RLS.
+
+1. Ação sem regra em `rules.json` lança erro; `rules.json` inválido falha na inicialização.
 2. `do` → `allowed`, linha registrada, ninguém informado.
 3. `do_and_inform` → `allowed`, executa e informa cada papel da faixa uma vez, **depois** da execução.
-4. `approve_then_do` sem aprovação → `awaiting_approval`, pedido aberto, provedor **não** chamado (o mock conta zero chamadas).
+4. `approve_then_do` sem aprovação → `awaiting_approval`, pedido aberto, provedor **não** chamado.
 5. `approve_then_do` com aprovações suficientes → `allowed`.
-6. `never_do` → `denied` mesmo com aprovação registrada; ação de `never_global` ou desligada pelo cliente → `denied`.
-7. Alçadas: valor no teto de uma faixa fica nela; um centavo acima cai na seguinte; acima da última faixa com teto cai na faixa sem teto; valor não inteiro lança erro.
-8. Período: com `per: month`, a soma do executado no mês + o pedido muda de faixa; executado do mês anterior não conta.
-9. Vários aprovadores: com `min_approvals: 2`, uma aprovação → continua aguardando; a mesma pessoa duas vezes conta uma; quem pediu não conta; duas pessoas distintas com papel da faixa → `allowed`.
-10. Config do cliente: sem config usa o padrão do produto; com config usa as faixas e os canais dele; config com faixa abaixo do `min_level`, fora de ordem ou `approve_then_do` sem aprovador é recusada ao gravar.
-11. Canais por cliente: o cliente A chama o CEO por WhatsApp e o cliente B por e-mail, para a mesma ação; papel sem canal próprio usa o padrão do cliente e depois o do produto.
-12. Expiração: `deny` grava `expired`; `escalate` grava `escalated` e abre para os aprovadores da faixa seguinte.
-13. Mesmo `requestId` duas vezes → a segunda é recusada.
-14. O tenant B não lê decisões nem config do tenant A (RLS).
-15. Aprovar sem sessão, com papel fora da faixa, de outro tenant, o próprio pedido ou pedido expirado → recusado.
-16. `UPDATE` / `DELETE` em `governance_decisions` e `governance_config` falha.
-17. Varredura: o `rg` do inventário 1.1 não acha chamada ao provedor fora de um ponto precedido pela porta.
+6. `never_do` → `denied` mesmo com aprovação registrada; ação de `never_global` ou desligada pelo cliente → `denied`, registrada com o motivo (não exceção).
+7. Alçadas: valor no teto de uma faixa fica nela; um centavo acima cai na seguinte; valor não inteiro, vazio ou texto lança erro; config com teto na última faixa é recusada.
+8. Período: com `per: month`, a soma dos liberados no mês + o pedido muda de faixa; o mês anterior não conta; o mesmo pedido não conta duas vezes; pedido que falhou não conta.
+9. Vários aprovadores:
+   - com `min_approvals: 2`, uma aprovação → continua aguardando;
+   - a mesma pessoa duas vezes conta uma;
+   - quem pediu não conta;
+   - duas pessoas sem o papel obrigatório → continua aguardando;
+   - com o papel obrigatório → `allowed`.
+10. Config do cliente:
+    - sem config, usa o padrão do produto;
+    - com config, usa as faixas e os canais dela;
+    - é recusada ao gravar a config abaixo do `min_level` ou do `floor` por valor, fora de ordem, com aprovação sem aprovador, com campo desconhecido, ou com lugar ou canal que o produto não oferece.
+11. Canais por cliente:
+    - o cliente A chama o CEO por WhatsApp e o cliente B por e-mail, para a mesma ação;
+    - papel sem canal próprio usa o padrão do cliente e depois o do produto;
+    - o selo está sempre lá;
+    - o lembrete padrão é metade do prazo;
+    - o padrão do cliente não passa por cima do aviso por ação do produto.
+12. Pedido aberto: depois de o cliente mudar a configuração, o pedido aberto mantém a faixa; um pedido novo usa a nova; pedido `rejected` dá `denied` mesmo se chegarem aprovações depois.
+13. Expiração: `deny` grava `expired` e a porta passa a dar `denied`; `escalate` grava `escalated`, e as aprovações na faixa seguinte liberam (`allowed`).
+14. O mesmo `requestId` executado duas vezes → a segunda é recusada, pela porta e pelo índice único.
+15. O tenant B não lê decisões nem config do tenant A e não insere (RLS).
+16. O endpoint recusa a aprovação quando ela vem:
+    - sem sessão;
+    - de papel fora da faixa;
+    - de outro tenant;
+    - do próprio pedido;
+    - de quem já votou;
+    - para pedido vencido.
+17. `UPDATE`, `DELETE` e `TRUNCATE` em `governance_decisions` e `governance_config` falham.
+18. `governance_verify` não devolve nada num registro íntegro e devolve a linha quando uma foi alterada.
+19. Falha no provedor grava `failed` e alerta; falha no aviso não desfaz a ação.
+20. Lint: importar SDK de provedor fora do módulo de provedores quebra o build.
 
 ## Parte 3 — Revisar uma spec ou um pull request
 
 Para qualquer agente ou revisor humano, em cada spec, tarefa ou PR, conferindo contra `governance/rules.json`:
 - Toda ação com efeito externo citada na spec existe em `rules.json`? Se não, a spec volta para o onboarding (não inventar a regra na spec).
+- As ações de `never_global` e as desligadas pelo cliente são recusadas e registradas?
 - A spec usa as alçadas (definidas no onboarding; o código só enquadra o pedido pela medida) em vez de um limite único fixo?
-- Faixas, aprovadores, quantidade de aprovações, canais e informados vêm da `governance_config` do cliente com o padrão do produto, não de constante?
+- Faixas, aprovadores, papéis obrigatórios, quantidade de aprovações, canais e informados vêm da `governance_config` do cliente com o padrão do produto, não de constante? O piso é conferido ao gravar a config?
 - O nível implementado em cada faixa é o do `rules.json` / config? Spec que executa sozinha algo de faixa `approve_then_do` é violação.
-- A spec chama a porta antes da ação, trata `awaiting_approval` e `denied` e informa os papéis da faixa depois de executar?
-- Valor em centavos, entrada validada com zod, cálculo determinístico?
-- Registro e config só de inserção, sem update em histórico?
+- A spec chama a porta antes da ação, trata `awaiting_approval` e `denied`, grava `executed` ou `failed` e informa os papéis da faixa depois de executar?
+- Aprovação só em tela autenticada ou pelo endpoint de aprovação, nunca por resposta num canal nem por link que aprova? Aviso nunca pede ação?
+- `requestId` estável e chave de idempotência enviada ao provedor? Isolamento por tenant em toda consulta?
+- Valor em centavos, entrada validada por schema (zod ou equivalente na sua stack), cálculo determinístico?
+- Registro e config só de inserção, sem update em histórico? Falhas vão para alertas, não para a fila de aprovação?
+- Agente de IA chega ao provedor só pela porta?
 
 Cada "não" é uma violação, nomeada pela regra `GOV-*` correspondente.
 
@@ -232,4 +296,5 @@ Cada "não" é uma violação, nomeada pela regra `GOV-*` correspondente.
 - Não pôr limite, faixa, nome de empresa, schema, aprovador ou canal fixo no código.
 - Não deixar o cliente configurar abaixo do piso do produto.
 - Não apagar nem reescrever linhas do registro ou da config; correção é uma linha nova.
+- Não pôr segredo no código nem no git, e não deixar IA calcular valor nem escolher a faixa.
 - Não ligar envio automático nenhum como parte da implantação: a porta entra com as ações no nível mais restrito aprovado.

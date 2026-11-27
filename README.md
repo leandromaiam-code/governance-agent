@@ -4,12 +4,12 @@ Defines and builds the approval rules of a product or AI agent: which actions th
 
 It has three parts:
 - **Onboarding in two layers.** Product: the actions, the default approval bands and the floor no client can loosen. Client: their own bands, approvers, where they approve and where they get notified.
-- **The gate in the code.** A single TypeScript gate called right before each action, 4 levels (do / do and inform / approve then do / never do), bands by amount or quantity summed over a period, minimum number of approvers, escalation on timeout, an insert-only decision log and config with a chained hash, and 17 tests.
+- **The gate in the code.** A single TypeScript gate called right before each action, 4 levels (do / do and inform / approve then do / never do), bands by amount or quantity summed over a period, required approvers and a minimum number of them, escalation on timeout, an insert-only decision log and config with a chained hash, and the list of 20 tests the pull request must include.
 - **Spec and pull request review.** A checklist any agent or reviewer can use to check a spec or PR against the rules.
 
 > 🇧🇷 Em português: define e implanta as regras de aprovação de um produto ou agente de IA (o que precisa de porta, em quais alçadas, quem aprova, quem é informado) e a porta no código. Instruções abaixo, em "Como usar".
 
-**Requirements:** Claude Code installed and signed in. The example code uses TypeScript, zod and Postgres with row-level security; adapt it to your stack.
+**Requirements:** Claude Code installed and signed in. The example code uses TypeScript with zod, and a Postgres migration written for Supabase (with the change for plain Postgres noted in it); with another stack, Claude adapts it.
 
 ## How to use
 
@@ -25,7 +25,7 @@ It has three parts:
 
 ## Como usar (português)
 
-**Requisito:** Claude Code instalado e com login feito. O código de exemplo usa TypeScript, zod e Postgres com RLS; adapte à sua stack.
+**Requisito:** Claude Code instalado e com login feito. O código de exemplo usa TypeScript com zod e uma migração Postgres escrita para Supabase (com a troca para Postgres puro indicada nela); em outra stack, o Claude adapta.
 
 1. Baixe e descompacte o pacote (no GitHub: botão verde **Code** → **Download ZIP**) e copie a pasta `governance-agent` (com o `SKILL.md` e o `guia-pt.md`) para:
    - `~/.claude/skills/` para usar em qualquer projeto (no Windows: `C:\Users\<seu usuário>\.claude\skills\`; crie a pasta se não existir); ou
@@ -39,9 +39,9 @@ It has three parts:
 
 ## License
 
-You may use this skill, including in your own or your company's commercial projects, and modify it for your own use. You may not resell, sublicense, redistribute or publish it, original or modified, alone or in a bundle, in any marketplace or repository. The documents and code you produce with it are yours. Provided as is, without warranty. Full terms in [LICENSE](LICENSE).
+You may use this skill, including in your own or your company's commercial projects, and modify it for your own use or your company's internal use. You may not sell, resell, sublicense, rent, give away, redistribute or publish it, original or modified, alone or in a bundle, in any marketplace, store, repository, website or other channel. The documents and code you produce with it are yours. Provided as is, without warranty. Full terms in [LICENSE](LICENSE).
 
-**Licença (resumo em português):** você pode usar a skill, inclusive em projetos comerciais seus ou da sua empresa, e modificá-la para uso próprio. Não pode revender, sublicenciar, redistribuir nem publicar a skill (original ou modificada), sozinha ou em pacote, em nenhum marketplace ou repositório. Os documentos e o código que você produzir com ela são seus. Sem garantia. Termos completos (em inglês) em [LICENSE](LICENSE).
+**Licença (resumo em português):** você pode usar a skill, inclusive em projetos comerciais seus ou da sua empresa, e modificá-la para uso próprio ou uso interno da sua empresa. Não pode vender, revender, sublicenciar, alugar, dar, redistribuir nem publicar a skill (original ou modificada), sozinha ou em pacote, em nenhum marketplace, loja, repositório, site ou outro canal. Os documentos e o código que você produzir com ela são seus. Sem garantia. Termos completos (em inglês) em [LICENSE](LICENSE).
 
 ## Support / Suporte
 
