@@ -53,10 +53,10 @@ Uma ação não tem um nível só: tem **alçadas**, faixas em ordem crescente d
 | `required_roles` | papéis que precisam estar entre as pessoas que aprovaram | `["role:ceo"]` |
 | `min_approvals` | quantas pessoas diferentes precisam aprovar | `2` |
 | `inform` | papéis avisados depois de executar (também em `approve_then_do`) | `["role:finance"]` |
-| `on_expire` | o que acontece se ninguém aprova no prazo: `deny` (padrão) ou `escalate` para os aprovadores da faixa seguinte | `escalate` |
+| `on_expire` | o que acontece se ninguém aprova no prazo: `deny` (padrão) ou `escalate` para os aprovadores da faixa seguinte. Escalar pode mudar quem aprova (ex.: gerente → CEO), mas a faixa seguinte não pode pedir menos aprovações nem tirar um papel obrigatório | `escalate` |
 
 A **medida** e o **período** são da ação:
-- `measure`: `amount_cents`, `quantity`, `recipients` (número de destinatários, inteiro) ou nenhuma. Ação sem medida tem exatamente uma faixa.
+- `measure`: `amount_cents`, `quantity`, `recipients` ou nenhuma. Ação sem medida tem exatamente uma faixa. A medida nunca é presumida: precisa estar no `data`. Para `recipients`, use `measure_from` com a lista de destino (ex. `"to"`), e a porta conta a lista em vez de confiar num número; para `amount_cents`, use `currency`, porque as faixas são numa moeda só, e a porta recusa pedido em outra.
 - `per`: `request` (só o pedido atual) ou `day` / `week` / `month` (soma dos pedidos abertos no período que estão liberados, executados ou ainda aguardando aprovação, + o atual, lida do registro). Com `per: month`, dez pagamentos de R$ 1.000 contam como R$ 10.000, mesmo enquanto aguardam aprovação.
 
 Exemplo de alçadas de `pay_supplier`:
@@ -201,16 +201,17 @@ Se o seu linter ou revisor acusar `TRUNCATE` ou `DELETE`, os gatilhos são de pr
 
 ### 2.2 A porta
 
-O TypeScript da seção 2.2 do `SKILL.md` (zod 3 ou 4, Node): `effectiveRule`, `validateClientConfig`, `clientChannels`, `gate` (antes de cada ação), `vote` (o miolo do endpoint de aprovação) e `expire` (a rotina agendada), mais o exemplo de uso na linha anterior à ação, o exemplo do endpoint e as consultas de referência para as dependências (`deps`). O `rules.json` é conferido ao carregar o módulo: faixa inválida, ação ao mesmo tempo em `actions` e em `never_global`, ou padrão que o produto não oferece impedem o app de subir. No exemplo de uso, o `data` leva tudo o que define o efeito (valor, moeda, fornecedor, conta), entra na impressão digital, e a chamada ao provedor é montada só a partir dele. Em outra stack, mantenha os mesmos passos e conferências.
+O TypeScript da seção 2.2 do `SKILL.md` (zod 3 ou 4, Node): `effectiveRule`, `validateClientConfig`, `clientChannels`, `gate` (antes de cada ação), `vote` (o miolo do endpoint de aprovação), `expire` (a rotina agendada) e `settle` (para uma execução de resultado desconhecido), mais o exemplo de uso na linha anterior à ação, o exemplo do endpoint e as consultas de referência para as dependências (`deps`). O `rules.json` é conferido ao carregar o módulo: faixa inválida, ação ao mesmo tempo em `actions` e em `never_global`, ou padrão que o produto não oferece impedem o app de subir. No exemplo de uso, o `data` leva tudo o que define o efeito (valor, moeda, fornecedor, conta), entra na impressão digital, e a chamada ao provedor é montada só a partir dele. Em outra stack, mantenha os mesmos passos e conferências.
 
 Pontos obrigatórios:
-- **Idempotência:** `requestId` estável, enviado também ao provedor como chave de idempotência. A porta recusa pedido que já tem linha `executed`, e o índice único `governance_one_execution` recusa no banco. Enquanto uma execução está `allowed` sem `executed` ou `failed` (por `IN_PROGRESS_MINUTES`), uma segunda execução do mesmo pedido é recusada como "in progress", para mensagem ou e-mail sem chave de idempotência não sair duas vezes.
-- **Trava:** `gate`, `vote` e `expire` rodam numa transação com uma trava por tenant e ação (`withLock`; no Postgres, `pg_advisory_xact_lock`), para dois pedidos simultâneos não lerem a soma do período antes de um deles ser gravado, e para um voto não cruzar com uma expiração ou um escalonamento.
+- **Idempotência:** `requestId` estável, enviado também ao provedor como chave de idempotência. A porta recusa pedido que já tem linha `executed`, e o índice único `governance_one_execution` recusa no banco. Enquanto uma execução está `allowed` sem `executed` ou `failed`, uma segunda execução do mesmo pedido é recusada: "in progress" por `IN_PROGRESS_MINUTES`, depois "outcome unknown" até alguém conferir no provedor e chamar `settle` com o que aconteceu de fato. Só o tempo nunca libera de novo, para mensagem ou e-mail sem chave de idempotência não sair duas vezes.
+- **Resultado só quando liberado:** `markExecuted` e `markFailed` só funcionam num resultado `allowed`; em qualquer outra decisão lançam erro. Resultados são gravados sem o caractere NUL, e `data` com ele é recusado.
+- **Trava:** `gate`, `vote`, `expire` e `settle` rodam numa transação READ COMMITTED cujo primeiro comando pega uma trava por tenant e ação (`withLock`; no Postgres, `pg_advisory_xact_lock`). Em REPEATABLE READ ou SERIALIZABLE a foto do banco seria tirada antes da trava, e dois pedidos poderiam ler a mesma soma. Com a trava, para dois pedidos simultâneos não lerem a soma do período antes de um deles ser gravado, e para um voto não cruzar com uma expiração ou um escalonamento.
 - **Alçada:** as faixas são as do onboarding (produto e cliente); o código só enquadra o pedido numa delas pela medida. A faixa aplicada, o valor medido e o valor do próprio pedido ficam na linha do registro. A soma do período junta o `request_value` dos pedidos abertos no período que foram executados, ou estão liberados, com falha (podem ser tentados de novo) ou ainda aguardando, uma vez por pedido; recusados, vencidos e negados que nunca rodaram não contam. Os pendentes contam para que dez pedidos logo abaixo de um teto não sejam aprovados, cada um, na faixa baixa.
 - **Um pedido, uma identidade:** a identidade do pedido vem da primeira linha dele no registro: quem pediu, a pessoa em nome de quem um agente agiu, e uma impressão digital do que foi pedido (`action` + `data`, normalizado para JSON simples, então uma data conta). Toda chamada seguinte com o mesmo `requestId`, de quem for (uma rotina de nova tentativa, uma nova execução depois da aprovação), mantém essa identidade, e uma chamada com outro valor ou outros dados dá `denied`: ninguém muda um pedido depois de feito ou aprovado. O estado vem da última linha (`requestState`).
 - **Pedido aberto:** quando o pedido pede aprovação (ou é escalado), ele fica com aquela faixa, os aprovadores dela, as faixas seguintes e o prazo (`band_snapshot`, `next_bands`, `expire_at`), mesmo que o cliente mude a configuração ou a soma do período mude. Um pedido que nunca pediu aprovação é enquadrado de novo pela soma atual quando tentado de novo. Pedido `rejected`, `expired` ou `denied` é final: chamar a porta de novo dá `denied`; nova tentativa precisa de novo `requestId`. Votos e expiração só agem em pedido que ainda aguarda e não foi executado.
 - **Chamadas recusadas:** uma chamada recusada porque o pedido mudou, já é final ou está em execução é gravada como `refused`. Ela não muda o estado do pedido, então não tira um pedido pendente da soma do período nem da fila de aprovação.
-- **Agentes:** pedido feito por um agente (`requester: "agent:<nome>"`) precisa trazer `onBehalfOf`, a pessoa em nome de quem ele age; nem o requerente nem essa pessoa podem aprovar, também quando uma rotina tenta de novo.
+- **Agentes e rotinas:** pedido feito por um agente (`requester: "agent:<nome>"`) ou por uma rotina que uma pessoa iniciou ou agendou (`"job:<nome>"`) precisa trazer `onBehalfOf`, a pessoa por trás dele; nem o requerente nem essa pessoa podem aprovar, também quando uma rotina tenta de novo. Só as rotinas listadas em `rules.json` → `system_jobs`, que nenhuma pessoa inicia, dispensam.
 - **Chamado uma vez:** os aprovadores são chamados quando o pedido abre, depois de gravado, não a cada nova chamada da porta; os lembretes vêm da rotina agendada.
 - **Vários aprovadores:** cada aprovação é uma linha `approved` com um aprovador, gravada pelo `vote`. Contam só pessoas distintas, com um dos papéis da faixa, do mesmo tenant, diferentes de quem pediu; todo papel de `required_roles` precisa estar entre elas. Uma recusa (`rejected`) encerra o pedido.
 - **Configuração do cliente:** lida da linha mais recente de `governance_config` do tenant. Toda leitura passa pelo `validateClientConfig`: uma configuração gravada que não passa mais (gravada sem validação, ou depois de o produto apertar o piso) falha fechada, a porta lança erro e nada roda para aquele tenant. Ao mudar o `rules.json`, revalide na CI a configuração mais recente de cada tenant. Gravar config nova passa por `validateClientConfig`, que recusa: campo ou ação desconhecidos, faixa abaixo do piso ou fora de ordem, aprovação sem aprovador, lugar ou canal que o produto não oferece.
@@ -231,7 +232,7 @@ Pontos obrigatórios:
 - **Lembrete e expiração:** uma rotina agendada lista os pedidos que aguardam, com o `remind_at` e o `expire_at` congelados (última consulta de referência), reenvia o chamado depois de `remind_at` e, passado `expire_at`, chama `expire`.
   - Se o pedido já tem as aprovações suficientes, devolve `complete`: enfileire a execução em vez de vencer.
   - `deny`: grava `expired`.
-  - `escalate`: grava `escalated` com a próxima faixa congelada e abre o pedido para os aprovadores dela.
+  - `escalate`: grava `escalated` com a próxima faixa congelada e o que foi pedido (os dados e o valor do primeiro pedido), e abre o pedido para os aprovadores dela, que veem o mesmo pedido.
   - Sem faixa seguinte, ou se a seguinte não é de aprovação, escalar = negar.
   - Avise quem pediu nos dois casos. Nada é apagado, e o vencimento nunca aprova.
 - **Resumos:** `daily_digest` / `weekly_digest` são lidos do registro (`decision='executed'` no período, por papel informado) por quem monta o resumo, sem fila separada.
@@ -249,7 +250,7 @@ Rode contra um Postgres de verdade (banco de teste ou embutido), não só com mo
 4. `approve_then_do` sem aprovação → `awaiting_approval`, pedido aberto, provedor **não** chamado; uma segunda chamada não reabre nem chama os aprovadores de novo.
 5. `approve_then_do` com aprovações suficientes → o `vote` devolve `complete`, e a nova execução (mesmo por outro chamador, como uma rotina) → `allowed`.
 6. Faixa `never_do`, ação de `never_global` ou desligada pelo cliente → `denied`, registrada com o motivo (não exceção); pedido negado continua negado quando chamado de novo com valor menor.
-7. Alçadas: valor no teto de uma faixa fica nela; um centavo acima cai na seguinte; valor não inteiro, vazio ou texto lança erro; config com teto na última faixa é recusada.
+7. Alçadas e medida: valor no teto de uma faixa fica nela; um centavo acima cai na seguinte; valor não inteiro, vazio, texto ou ausente lança erro; com `measure_from`, a lista é contada e um número diferente é recusado; outra moeda é recusada; config com teto na última faixa, ou cujo escalonamento pede menos aprovações ou tira um papel obrigatório, é recusada.
 8. Período: com `per: month`, a soma dos pedidos do mês (liberados, executados, com falha ou pendentes) + o pedido muda de faixa; pedidos que aguardam aprovação contam; recusado não conta; o mês anterior não conta; o mesmo pedido não conta duas vezes; uma chamada recusada (ex.: o mesmo `requestId` com outros dados) não tira um pedido pendente da soma nem da fila; valores que o driver devolve como texto são somados como números.
 9. Vários aprovadores:
    - com `min_approvals: 2`, uma aprovação → continua aguardando;
@@ -271,8 +272,8 @@ Rode contra um Postgres de verdade (banco de teste ou embutido), não só com mo
     - o lembrete padrão é metade do prazo;
     - o padrão do cliente não passa por cima do aviso por ação do produto.
 12. Pedido aberto: depois de o cliente mudar a configuração, o pedido aberto mantém a faixa e o prazo; um pedido novo usa a nova; chamar de novo com outro valor, outros dados ou outra data → `denied`; pedido `rejected` dá `denied` e não aceita mais votos; recusa depois de o pedido ser liberado ou executado é recusada, e o pedido executado continua contando no período.
-13. Expiração: antes do `expire_at` nada acontece; `deny` grava `expired` e a porta passa a dar `denied`; `escalate` grava `escalated` a partir das faixas congeladas, só os papéis da faixa seguinte votam, e as aprovações deles liberam (`allowed`); pedido já todo aprovado não vence (`complete`); voto depois do prazo é recusado.
-14. O mesmo `requestId` executado duas vezes → a segunda é recusada, pela porta e pelo índice único; uma segunda execução enquanto a primeira ainda está em andamento → recusada.
+13. Expiração: antes do `expire_at` nada acontece; o pedido escalado leva os dados e o valor do primeiro pedido aos novos aprovadores; `deny` grava `expired` e a porta passa a dar `denied`; `escalate` grava `escalated` a partir das faixas congeladas, só os papéis da faixa seguinte votam, e as aprovações deles liberam (`allowed`); pedido já todo aprovado não vence (`complete`); voto depois do prazo é recusado.
+14. O mesmo `requestId` executado duas vezes → a segunda é recusada, pela porta e pelo índice único; uma segunda execução enquanto a primeira está em andamento → recusada, e depois de `IN_PROGRESS_MINUTES` continua recusada ("outcome unknown") até o `settle`; `markExecuted`/`markFailed` num resultado que não é `allowed` → erro.
 15. O tenant B não lê decisões nem config do tenant A, não insere e não chama o `governance_verify` (RLS e permissões).
 16. O `vote` e o endpoint recusam a aprovação quando ela vem:
     - sem sessão;
@@ -282,7 +283,7 @@ Rode contra um Postgres de verdade (banco de teste ou embutido), não só com mo
     - de quem já votou nesta faixa;
     - para pedido vencido.
 
-    Pedido de agente sem `onBehalfOf` também é recusado. Quando uma rotina tenta de novo um pedido que falhou e ele agora precisa de aprovação, o primeiro requerente (e a pessoa do agente) continua sem poder aprovar.
+    Pedido de agente, ou de rotina fora de `system_jobs`, sem `onBehalfOf` também é recusado. Quando uma rotina tenta de novo um pedido que falhou e ele agora precisa de aprovação, o primeiro requerente (e a pessoa do agente) continua sem poder aprovar.
 17. `UPDATE`, `DELETE` e `TRUNCATE` em `governance_decisions` e `governance_config` falham.
 18. `governance_verify` não devolve nada num registro íntegro, mesmo com inserções de ações diferentes do mesmo tenant e ids fora de ordem; devolve a linha quando uma foi alterada; remover a última linha muda o `governance_head`, comparado com a âncora guardada.
 19. Falha no provedor grava `failed` e alerta; o pedido que falhou continua contando no período; nova tentativa com o mesmo `requestId` passa pela porta de novo e é enquadrada pela soma atual; falha no aviso não desfaz a ação.
@@ -300,7 +301,8 @@ Para qualquer agente ou revisor humano, em cada spec, tarefa ou PR, conferindo c
 - Uma nova chamada confere que o pedido é o mesmo que foi aprovado (impressão digital), e o `data` leva tudo o que define o efeito (valor, moeda, favorecido, conta), com a chamada ao provedor montada só a partir dele?
 - A soma do período inclui os pedidos que ainda aguardam, e as chamadas recusadas deixam o estado do pedido como está?
 - O requerente (e a pessoa em nome de quem um agente age) fica fora da aprovação, com pessoas distintas, papéis obrigatórios, prazo congelado e escalonamento a partir das faixas congeladas?
-- `gate`, `vote` e `expire` rodam sob a mesma trava por tenant e ação?
+- `gate`, `vote`, `expire` e `settle` rodam sob a mesma trava por tenant e ação, em READ COMMITTED?
+- A medida sai dos próprios dados (`measure_from`, `currency`), e uma execução sem resultado é resolvida com `settle` em vez de rodar de novo?
 - O que precisa valer para todo cliente está em `min_level`, `floor` ou `never_global`, e não só nas faixas padrão do produto?
 - O topo do registro de decisões é ancorado fora do banco?
 - Aprovação só em tela autenticada ou pelo endpoint de aprovação, nunca por resposta num canal nem por link que aprova? Aviso nunca pede ação?
