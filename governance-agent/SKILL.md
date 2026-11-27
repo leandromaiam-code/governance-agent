@@ -439,8 +439,8 @@ type Action = z.infer<typeof Action>;
 const Notice = z.object({ when: z.enum(["immediately", "daily_digest", "weekly_digest"]), where: z.array(NoticeChannel).min(1) }).strict();
 const Approval = z.object({
   where: Where.optional(),
-  remind_hours: z.number().positive().optional(),
-  expire_hours: z.number().positive().optional(),
+  remind_hours: z.number().positive().max(24 * 365).optional(),
+  expire_hours: z.number().positive().max(24 * 365).optional(),
 }).strict();
 const Settings = {
   approval: Approval.optional(),
@@ -558,47 +558,57 @@ for (const name of rules.never_global) if (rules.actions[name]) throw new Error(
 const d = rules.client_defaults; // the product defaults themselves must be valid and offered
 validateClientConfig({ approval: d.approval, call: d.call, notice: d.notice });
 
-// what was asked, so an approved request can't be changed afterwards
+// what was asked, so an approved request can't be changed afterwards (data is normalized to plain JSON first: a Date becomes its ISO text)
 const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
   : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`
   : JSON.stringify(v ?? null);
 const fingerprint = (action: string, data: unknown) => createHash("sha256").update(canonical({ action, data })).digest("hex");
 
 
-// ---------- dependencies (your database code; reference queries in the skill) ----------
+// ---------- request state (your database code; reference queries in the skill) ----------
+// A request's lifecycle rows: allowed, awaiting_approval, escalated, executed, failed, rejected, expired, denied.
+// Its identity (requester, on_behalf_of, fingerprint) comes from its FIRST lifecycle row; its state from the LATEST one.
+// 'approved' (votes) and 'refused' (refused calls) never change the state.
 const Instant = z.union([z.string(), z.date()]).nullable().transform((v) => (v === null ? null : new Date(v)));
-export const OpenRequest = z.object({              // the request's state, from its latest lifecycle row
-  status: z.enum(["awaiting_approval", "escalated", "rejected", "expired", "denied"]),
-  band: Int.nullable(), snapshot: Band.nullable(),  // band frozen at opening (or escalation); null for a request denied at once
-  next: z.array(Band).nullable().transform((v) => v ?? []),        // the bands after it, frozen too
-  measured: Int.nullable(), requester: z.string(), on_behalf_of: z.string().nullable(),
-  fingerprint: z.string().nullable(), expire_at: Instant,
+export const RequestState = z.object({
+  state: z.enum(["allowed", "awaiting_approval", "escalated", "executed", "failed", "rejected", "expired", "denied"]),
+  state_at: Instant,
+  requester: z.string(), on_behalf_of: z.string().nullable(), fingerprint: z.string(),
+  executed: z.coerce.boolean(),
+  // frozen at opening (or at the latest escalation); null when the request never asked for approval
+  band: Int.nullable(), snapshot: Band.nullable(), next: z.array(Band).nullable().transform((v) => v ?? []),
+  measured: Int.nullable(), expire_at: Instant,
 });
-export type OpenRequest = z.infer<typeof OpenRequest>;
+export type RequestState = z.infer<typeof RequestState>;
 const FINAL = ["rejected", "expired", "denied"] as const;
+const WAITING = ["awaiting_approval", "escalated"] as const;
 export const IN_PROGRESS_MINUTES = 15;              // an 'allowed' run without 'executed'/'failed' blocks a second run for this long
 
 export type Deps = {
   withLock: <T>(tenantId: string, action: string, fn: () => Promise<T>) => Promise<T>; // one DB transaction + a lock per tenant and action
   clientConfig: (tenantId: string) => Promise<{ id: number | string; config: unknown } | null>; // most recent governance_config row
-  openRequest: (tenantId: string, action: string, requestId: string) => Promise<unknown>;      // row shaped like OpenRequest, or null
-  lastRun: (tenantId: string, action: string, requestId: string) => Promise<{ decision: string; at: string | Date } | null>;
+  requestState: (tenantId: string, action: string, requestId: string) => Promise<unknown>;     // row shaped like RequestState, or null
   periodSum: (tenantId: string, action: string, per: "day" | "week" | "month", exceptRequestId: string) => Promise<unknown>; // the total
   approvals: (tenantId: string, action: string, requestId: string, band: number) => Promise<{ user: string; role: string }[]>;
-  alreadyExecuted: (tenantId: string, action: string, requestId: string) => Promise<boolean>;
   openApproval: (p: { tenantId: string; action: string; requestId: string; band: number; snapshot: Band; missing: number;
                       missingRoles: string[]; channels: ReturnType<typeof clientChannels>; data: unknown }) => Promise<void>;
   record: (row: Record<string, unknown>) => Promise<void>; // insert into governance_decisions (seq and hash are set by the database)
 };
 
-async function load(tenantId: string, action: string, requestId: string, deps: Pick<Deps, "clientConfig" | "openRequest">) {
+async function load(tenantId: string, action: string, requestId: string, deps: Pick<Deps, "clientConfig" | "requestState">) {
   const cfg = await deps.clientConfig(tenantId);
-  const client = cfg ? ClientConfig.parse(cfg.config) : null; // an invalid stored config fails closed: nothing runs for that tenant
-  const raw = await deps.openRequest(tenantId, action, requestId);
-  return { cfgId: cfg ? Int.parse(cfg.id) : null, client, open: raw ? OpenRequest.parse(raw) : null };
+  const client = cfg ? validateClientConfig(cfg.config) : null; // a stored config that no longer passes fails closed for the tenant
+  const raw = await deps.requestState(tenantId, action, requestId);
+  return { cfgId: cfg ? Int.parse(cfg.id) : null, client, st: raw ? RequestState.parse(raw) : null };
 }
 
-// who can't approve: the requester and the person an agent acts for
+// waiting = can still receive votes or expire: waiting state, frozen band, not executed
+function waiting(st: RequestState | null) {
+  if (!st || st.executed || !(WAITING as readonly string[]).includes(st.state) || !st.snapshot || st.band === null) return null;
+  return { ...st, snapshot: st.snapshot, band: st.band };
+}
+
+// who can't approve: the original requester and the person an agent acts for
 function tally(o: { snapshot: Band; requester: string; on_behalf_of: string | null }, votes: { user: string; role: string }[]) {
   const valid = votes.filter((v) => v.user !== o.requester && v.user !== o.on_behalf_of && o.snapshot.approvers.includes(v.role));
   const people = [...new Set(valid.map((v) => v.user))];
@@ -619,81 +629,80 @@ const Request = z.object({
   now: z.date().optional(),
 });
 
-type Refused = { decision: Decision; level: Level; band: number; reason: string; inform: { role: string; notice: unknown }[];
-                 markExecuted: (r: Record<string, unknown>) => Promise<void>; markFailed: (e: string) => Promise<void> };
+type Result = { decision: Decision; level: Level; band: number; reason: string | null; inform: { role: string; notice: unknown }[];
+                markExecuted: (r: Record<string, unknown>) => Promise<void>; markFailed: (e: string) => Promise<void> };
 
-export async function gate(input: z.input<typeof Request>, deps: Deps) {
+export async function gate(input: z.input<typeof Request>, deps: Deps): Promise<Result> {
   const r = Request.parse(input);
   if (r.requester.startsWith("agent:") && !r.onBehalfOf) throw new Error("an agent's request needs onBehalfOf (the person it acts for)");
+  const data = JSON.parse(JSON.stringify(r.data)) as Record<string, unknown>; // plain JSON: what is fingerprinted is what is stored
   const now = r.now ?? new Date();
   return deps.withLock(r.tenantId, r.action, async () => {
-    if (await deps.alreadyExecuted(r.tenantId, r.action, r.requestId)) throw new Error(`action already executed: ${r.action}/${r.requestId}`);
-
-    const { cfgId, client, open } = await load(r.tenantId, r.action, r.requestId, deps);
+    const { cfgId, client, st } = await load(r.tenantId, r.action, r.requestId, deps);
+    if (st?.executed) throw new Error(`action already executed: ${r.action}/${r.requestId}`);
     const rule = effectiveRule(r.action, client);
     const channels = clientChannels(r.action, client);
-    const fp = fingerprint(r.action, r.data);
-    const requester = open?.requester ?? r.requester;            // whoever calls again (e.g. a job after the approval), the original counts
-    const onBehalfOf = open ? open.on_behalf_of : (r.onBehalfOf ?? null);
+    const fp = fingerprint(r.action, data);
+    const requester = st?.requester ?? r.requester;              // the first requester, whoever calls again (e.g. a retry job)
+    const onBehalfOf = st ? st.on_behalf_of : (r.onBehalfOf ?? null);
     const base = { tenant_id: r.tenantId, action: r.action, request_id: r.requestId, requester,
                    rules_version: rules.version, config_version: cfgId };
-    // a refused call doesn't change the request: it is not a new state, so it doesn't take the request out of the period sum or the queue
-    const refuse = async (reason: string, band: number | null, level: Level): Promise<Refused> => {
-      await deps.record({ ...base, band, level, decision: "refused", reason, data: { attempted_fingerprint: fp } });
-      const no = async () => { throw new Error(`refused: ${reason}`); };
-      return { decision: "denied", level, band: band ?? 0, reason, inform: [], markExecuted: no, markFailed: no };
+    const no = (reason: string) => async () => { throw new Error(`refused: ${reason}`); };
+    // a refused call doesn't change the request: it is not a lifecycle row, so the sum and the queue keep the request as it was
+    const refuse = async (reason: string): Promise<Result> => {
+      const level = st?.snapshot?.level ?? "never_do";
+      await deps.record({ ...base, band: st?.band ?? null, level, decision: "refused", reason, data: { attempted_fingerprint: fp } });
+      return { decision: "denied", level, band: st?.band ?? 0, reason, inform: [], markExecuted: no(reason), markFailed: no(reason) };
     };
 
-    if (!rule.blocked && open && (FINAL as readonly string[]).includes(open.status))
-      return refuse(open.status, open.band, open.snapshot?.level ?? "never_do");        // rejected, expired and denied are final
-    if (!rule.blocked && open && open.fingerprint !== fp)
-      return refuse("request changed after it was opened", open.band, open.snapshot?.level ?? "never_do");
-    const last = await deps.lastRun(r.tenantId, r.action, r.requestId);
-    if (last?.decision === "allowed" && now.getTime() - new Date(last.at).getTime() < IN_PROGRESS_MINUTES * 60_000)
-      return refuse("in progress", open?.band ?? null, open?.snapshot?.level ?? "do");   // another run of the same request is executing
+    if (st && st.fingerprint !== fp) return refuse("request changed after it was first made");
+    if (st && (FINAL as readonly string[]).includes(st.state)) return refuse(st.state);            // rejected, expired, denied are final
+    if (st?.state === "allowed" && st.state_at && now.getTime() - st.state_at.getTime() < IN_PROGRESS_MINUTES * 60_000)
+      return refuse("in progress");                                                                  // another run is executing
 
     let current: number | null = null, measured: number | null = null;
     if (rule.measure) {
-      const raw = r.data[rule.measure] ?? (rule.measure === "quantity" ? 1 : undefined);
+      const raw = data[rule.measure] ?? (rule.measure === "quantity" ? 1 : undefined);
       current = z.number().int().nonnegative().safe().parse(raw);                  // money in whole minor units; "", "12" or 1.5 = error
       measured = current + (rule.per === "request" ? 0 : Int.parse(await deps.periodSum(r.tenantId, r.action, rule.per, r.requestId)));
     }
 
     let idx: number, band: Band, next: Band[], decision: Decision, reason: string | null = null;
-    let approvedBy: string[] = [];
+    let approvedBy: string[] = [], opening: { missing: number; missingRoles: string[] } | null = null;
+    const frozen = st?.snapshot && st.band !== null ? { band: st.band, snapshot: st.snapshot } : null;
     if (rule.blocked) {
       idx = 0; band = rule.bands[0]!; next = []; decision = "denied"; reason = rule.blocked;
     } else {
-      // an open request keeps the band it was opened (or escalated) with; a new one is placed by its measure
-      idx = open?.band ?? rule.bands.findIndex((b) => b.up_to === undefined || (measured ?? 0) <= b.up_to);
-      band = open?.snapshot ?? rule.bands[idx]!;
-      next = open ? open.next : rule.bands.slice(idx + 1);
-      if (open) measured = open.measured;
+      // a request that already asked for approval keeps that band; otherwise it is placed by its measure (also on a retry)
+      idx = frozen ? frozen.band : rule.bands.findIndex((b) => b.up_to === undefined || (measured ?? 0) <= b.up_to);
+      band = frozen ? frozen.snapshot : rule.bands[idx]!;
+      next = frozen ? st!.next : rule.bands.slice(idx + 1);
+      if (frozen) measured = st!.measured;
       if (band.level === "never_do") { decision = "denied"; reason = `band ${idx}`; }
       else if (band.level !== "approve_then_do") decision = "allowed";
       else {
         const t = tally({ snapshot: band, requester, on_behalf_of: onBehalfOf }, await deps.approvals(r.tenantId, r.action, r.requestId, idx));
         approvedBy = t.people;
         decision = t.complete ? "allowed" : "awaiting_approval";
-        if (decision === "awaiting_approval" && !open) // opened (and approvers called) once; reminders come from the scheduled job
-          await deps.openApproval({ tenantId: r.tenantId, action: r.action, requestId: r.requestId, band: idx, snapshot: band,
-                                    missing: Math.max(band.min_approvals - t.people.length, 0), missingRoles: t.missingRoles, channels, data: r.data });
+        if (decision === "awaiting_approval" && !frozen) opening = { missing: Math.max(band.min_approvals - t.people.length, 0), missingRoles: t.missingRoles };
       }
     }
 
     const inform = decision === "allowed" && band.level !== "do" ? [...new Set(band.inform)] : [];
     const row = { ...base, band: idx, level: band.level, measured_value: measured, request_value: current };
-    const deadlines = decision === "awaiting_approval"
-      ? { expire_at: deadline(now, channels.approval.expire_hours), remind_at: deadline(now, channels.approval.remind_hours) } : {};
-    if (!(decision === "awaiting_approval" && open)) // the request is recorded once when it opens, not on every call
-      await deps.record({ ...row, decision, reason, data: { ...r.data, fingerprint: fp, on_behalf_of: onBehalfOf, band_snapshot: band,
+    const deadlines = opening ? { expire_at: deadline(now, channels.approval.expire_hours), remind_at: deadline(now, channels.approval.remind_hours) } : {};
+    if (!(decision === "awaiting_approval" && frozen)) // a waiting request is recorded once, when it opens
+      await deps.record({ ...row, decision, reason, data: { ...data, fingerprint: fp, on_behalf_of: onBehalfOf, band_snapshot: band,
                                                             next_bands: next, approved_by: approvedBy, ...deadlines } });
+    if (opening) // approvers are called once, after the request is recorded; reminders come from the scheduled job
+      await deps.openApproval({ tenantId: r.tenantId, action: r.action, requestId: r.requestId, band: idx, snapshot: band, ...opening, channels, data });
 
+    const life = { fingerprint: fp, on_behalf_of: onBehalfOf };
     return {
       decision, level: band.level, band: idx, reason,
       inform: inform.map((role) => ({ role, notice: channels.notice(role) })),
-      markExecuted: async (result: Record<string, unknown>) => deps.record({ ...row, decision: "executed", data: { ...result, inform } }),
-      markFailed: async (error: string) => deps.record({ ...row, decision: "failed", reason: error }),
+      markExecuted: async (result: Record<string, unknown>) => deps.record({ ...row, decision: "executed", data: { ...result, ...life, inform } }),
+      markFailed: async (error: string) => deps.record({ ...row, decision: "failed", reason: error, data: life }),
     };
   });
 }
@@ -701,12 +710,11 @@ export async function gate(input: z.input<typeof Request>, deps: Deps) {
 // ---------- the approval endpoint's core: POST /governance/approve and /reject ----------
 // userRoles come from the server-side session (the product's own roles table, same tenant), never from the request body
 export async function vote(v: { tenantId: string; action: string; requestId: string; user: string; userRoles: string[]; vote: "approved" | "rejected"; now?: Date },
-                           deps: Pick<Deps, "withLock" | "clientConfig" | "openRequest" | "approvals" | "record">) {
+                           deps: Pick<Deps, "withLock" | "clientConfig" | "requestState" | "approvals" | "record">) {
   return deps.withLock(v.tenantId, v.action, async () => {
-    const { cfgId, open } = await load(v.tenantId, v.action, v.requestId, deps);
-    if (!open || !open.snapshot || open.band === null || (open.status !== "awaiting_approval" && open.status !== "escalated"))
-      throw new Error("request is not waiting for approval");
-    const o = { ...open, snapshot: open.snapshot, band: open.band };
+    const { cfgId, st } = await load(v.tenantId, v.action, v.requestId, deps);
+    const o = waiting(st);
+    if (!o) throw new Error("request is not waiting for approval");          // also after it was allowed or executed
     if (!o.expire_at || (v.now ?? new Date()).getTime() > o.expire_at.getTime()) throw new Error("request expired"); // deadline frozen at opening
     if (v.user === o.requester || v.user === o.on_behalf_of) throw new Error("the requester can't approve their own request");
     const votes = await deps.approvals(v.tenantId, v.action, v.requestId, o.band);
@@ -716,7 +724,7 @@ export async function vote(v: { tenantId: string; action: string; requestId: str
     if (!role) throw new Error("user has no role that can approve this band");
     await deps.record({ tenant_id: v.tenantId, action: v.action, request_id: v.requestId, requester: o.requester,
                         rules_version: rules.version, config_version: cfgId, band: o.band, level: o.snapshot.level,
-                        decision: v.vote, approver: v.user, data: { role } });
+                        decision: v.vote, approver: v.user, data: { role, fingerprint: o.fingerprint, on_behalf_of: o.on_behalf_of } });
     // complete = the caller re-runs the action (same requestId and data), which now passes the gate
     return { complete: v.vote === "approved" && tally(o, [...votes, { user: v.user, role }]).complete, rejected: v.vote === "rejected" };
   });
@@ -724,28 +732,29 @@ export async function vote(v: { tenantId: string; action: string; requestId: str
 
 // ---------- expiry: the scheduled job calls this for each waiting request past its expire_at ----------
 export async function expire(req: { tenantId: string; action: string; requestId: string; now?: Date },
-                             deps: Pick<Deps, "withLock" | "clientConfig" | "openRequest" | "approvals" | "record" | "openApproval">) {
+                             deps: Pick<Deps, "withLock" | "clientConfig" | "requestState" | "approvals" | "record" | "openApproval">) {
   const now = req.now ?? new Date();
   return deps.withLock(req.tenantId, req.action, async () => {
-    const { cfgId, client, open } = await load(req.tenantId, req.action, req.requestId, deps);
-    if (!open || !open.snapshot || open.band === null || (open.status !== "awaiting_approval" && open.status !== "escalated")) return "not_waiting" as const;
-    const o = { ...open, snapshot: open.snapshot, band: open.band };
+    const { cfgId, client, st } = await load(req.tenantId, req.action, req.requestId, deps);
+    const o = waiting(st);
+    if (!o) return "not_waiting" as const;
     if (o.expire_at && now.getTime() <= o.expire_at.getTime()) return "not_due" as const;
     if (tally(o, await deps.approvals(req.tenantId, req.action, req.requestId, o.band)).complete)
       return "complete" as const;                         // fully approved: re-run the action instead of expiring it
     const base = { tenant_id: req.tenantId, action: req.action, request_id: req.requestId, requester: o.requester,
                    rules_version: rules.version, config_version: cfgId, measured_value: o.measured };
+    const life = { fingerprint: o.fingerprint, on_behalf_of: o.on_behalf_of };
     const [next, ...rest] = o.next;                       // the bands frozen at opening, not the current config
     if (o.snapshot.on_expire === "escalate" && next?.level === "approve_then_do") {
       const ch = clientChannels(req.action, client);
       await deps.record({ ...base, band: o.band + 1, level: next.level, decision: "escalated",
-                          data: { fingerprint: o.fingerprint, on_behalf_of: o.on_behalf_of, band_snapshot: next, next_bands: rest,
+                          data: { ...life, band_snapshot: next, next_bands: rest,
                                   expire_at: deadline(now, ch.approval.expire_hours), remind_at: deadline(now, ch.approval.remind_hours) } });
       await deps.openApproval({ tenantId: req.tenantId, action: req.action, requestId: req.requestId, band: o.band + 1, snapshot: next,
                                 missing: next.min_approvals, missingRoles: next.required_roles, channels: ch, data: {} });
       return "escalated" as const;                        // notify the requester
     }
-    await deps.record({ ...base, band: o.band, level: o.snapshot.level, decision: "expired" });
+    await deps.record({ ...base, band: o.band, level: o.snapshot.level, decision: "expired", data: life });
     return "expired" as const;                            // notify the requester
   });
 }
@@ -794,45 +803,45 @@ Reference queries for `deps` (Postgres):
 -- withLock: run gate, vote and expire inside one transaction that starts with
 select pg_advisory_xact_lock(hashtext($1 || ':' || $2));  -- tenant_id, action
 
--- openRequest: the request's state + what was frozen when it was opened or escalated (no row = not opened)
-select s.decision as status, o.band, o.data -> 'band_snapshot' as snapshot, o.data -> 'next_bands' as next,
-       o.measured_value as measured, s.requester, o.data ->> 'on_behalf_of' as on_behalf_of,
-       o.data ->> 'fingerprint' as fingerprint, o.data ->> 'expire_at' as expire_at
-  from (select decision, requester from <schema>.governance_decisions
+-- requestState: identity from the FIRST lifecycle row, state from the LATEST one, frozen band from the latest opening
+-- or escalation (no row = the request was never made)
+select l.decision as state, l.created_at as state_at,
+       f.requester, f.data ->> 'on_behalf_of' as on_behalf_of, f.data ->> 'fingerprint' as fingerprint,
+       exists (select 1 from <schema>.governance_decisions e
+                where e.tenant_id = $1 and e.action = $2 and e.request_id = $3 and e.decision = 'executed') as executed,
+       o.band, o.data -> 'band_snapshot' as snapshot, o.data -> 'next_bands' as next,
+       o.measured_value as measured, o.data ->> 'expire_at' as expire_at
+  from (select decision, created_at from <schema>.governance_decisions
          where tenant_id = $1 and action = $2 and request_id = $3
-           and decision in ('awaiting_approval', 'escalated', 'rejected', 'expired', 'denied')
-         order by id desc limit 1) s
+           and decision in ('allowed', 'awaiting_approval', 'escalated', 'executed', 'failed', 'rejected', 'expired', 'denied')
+         order by id desc limit 1) l
+ cross join lateral (select requester, data from <schema>.governance_decisions
+         where tenant_id = $1 and action = $2 and request_id = $3
+           and decision in ('allowed', 'awaiting_approval', 'escalated', 'executed', 'failed', 'rejected', 'expired', 'denied')
+         order by id limit 1) f
   left join lateral (select band, data, measured_value from <schema>.governance_decisions
          where tenant_id = $1 and action = $2 and request_id = $3 and decision in ('awaiting_approval', 'escalated')
          order by id desc limit 1) o on true;
 
--- lastRun: the latest run of the request (an 'allowed' without 'executed'/'failed' after it = in progress)
-select decision, created_at as at from <schema>.governance_decisions
- where tenant_id = $1 and action = $2 and request_id = $3 and decision in ('allowed', 'executed', 'failed')
- order by id desc limit 1;
-
--- periodSum (return the total column): every request opened in the period whose state is allowed, executed, failed
--- (it can be retried) or still waiting for approval, once per request, except the current one.
--- Rejected, expired and denied don't count. $3 = 'day' | 'week' | 'month'; use the tenant's time zone if needed.
+-- periodSum (return the total column): every request opened in the period that was executed, or whose state is
+-- allowed, failed (it can be retried) or still waiting for approval, once per request, except the current one.
+-- Rejected, expired and denied (never executed) don't count. $3 = 'day' | 'week' | 'month'; use the tenant's time zone if needed.
 select coalesce(sum(v), 0)::bigint as total from (
-  select distinct on (request_id) request_id, decision, v, first_at from (
+  select distinct on (request_id) request_id, decision, v, first_at, ran from (
     select d.id, d.request_id, d.decision,
            max(d.request_value) over (partition by d.request_id) as v,
-           min(d.created_at) over (partition by d.request_id) as first_at
+           min(d.created_at) over (partition by d.request_id) as first_at,
+           bool_or(d.decision = 'executed') over (partition by d.request_id) as ran
       from <schema>.governance_decisions d
      where d.tenant_id = $1 and d.action = $2 and d.request_id <> $4
        and d.decision in ('allowed', 'awaiting_approval', 'escalated', 'executed', 'failed', 'rejected', 'expired', 'denied')) z
    order by request_id, id desc) latest
- where decision in ('allowed', 'awaiting_approval', 'escalated', 'executed', 'failed')
+ where (ran or decision in ('allowed', 'awaiting_approval', 'escalated', 'failed'))
    and first_at >= date_trunc($3, now() at time zone 'UTC') at time zone 'UTC';
 
 -- approvals: one row per person who approved this request in this band (written by vote)
 select approver as "user", data ->> 'role' as role from <schema>.governance_decisions
  where tenant_id = $1 and action = $2 and request_id = $3 and band = $4 and decision = 'approved';
-
--- alreadyExecuted
-select 1 from <schema>.governance_decisions
- where tenant_id = $1 and action = $2 and request_id = $3 and decision = 'executed';
 
 -- Approvals screen and the scheduled job: requests whose state is still waiting, with their frozen deadlines.
 -- The job sends the reminder after remind_at and calls expire after expire_at.
@@ -849,13 +858,14 @@ select * from (
 Mandatory points:
 - **Idempotency:** a stable `requestId`, also sent to the provider as its idempotency key. The gate refuses a request that already has an `executed` row, and the unique index `governance_one_execution` refuses it in the database. While a run is `allowed` without `executed` or `failed` (for `IN_PROGRESS_MINUTES`), a second run of the same request is refused as "in progress", so a message or email without an idempotency key isn't sent twice.
 - **Lock:** `gate`, `vote` and `expire` run inside one transaction holding a lock per tenant and action (`withLock`; in Postgres, `pg_advisory_xact_lock`), so two requests can't both read the period sum before either is recorded, and a vote can't cross an expiry or an escalation.
-- **Bands:** the bands are the ones defined in onboarding (product and client); the code only places the request in one of them by its measure. The band applied, the measured value and the request's own value go into the log row. The period sum adds up `request_value` of the requests opened in the period that are allowed, executed, failed (they can be retried) or still waiting, once per request; rejected, expired and denied ones don't count. Pending requests count so that ten requests just under a ceiling can't each be approved in the low band.
-- **Open request:** once a request is opened (or escalated), it keeps that band, its approvers and the bands after it (`band_snapshot`, `next_bands`), even if the client changes the configuration or the period sum moves. It also keeps a fingerprint of what was asked (`action` + `data`): calling the gate again with a different amount or different data returns `denied`, so nobody can change a request after it was approved. The original requester stays the requester, whoever calls again (e.g. a job after the approval). The deadline (`expire_at`) is frozen at opening too. A `rejected`, `expired` or `denied` request is final: calling the gate again returns `denied`; a new attempt needs a new `requestId`.
+- **Bands:** the bands are the ones defined in onboarding (product and client); the code only places the request in one of them by its measure. The band applied, the measured value and the request's own value go into the log row. The period sum adds up `request_value` of the requests opened in the period that were executed, or are allowed, failed (they can be retried) or still waiting, once per request; rejected, expired and denied ones that never ran don't count. Pending requests count so that ten requests just under a ceiling can't each be approved in the low band.
+- **One request, one identity:** a request's identity comes from its first row in the log: who asked, the person an agent acted for, and a fingerprint of what was asked (`action` + `data`, normalized to plain JSON, so a date counts). Every later call with the same `requestId`, by anyone (a retry job, a re-run after approval), keeps that identity, and a call with a different amount or different data returns `denied`: nobody can change a request after it was made or approved. Its state comes from its latest row (`requestState`).
+- **Open request:** once a request asks for approval (or is escalated), it keeps that band, its approvers, the bands after it and its deadline (`band_snapshot`, `next_bands`, `expire_at`), even if the client changes the configuration or the period sum moves. A request that never asked for approval is placed again by the current sum when retried. A `rejected`, `expired` or `denied` request is final: calling the gate again returns `denied`; a new attempt needs a new `requestId`. Votes and expiry only act on a request that is still waiting and was not executed.
 - **Refused calls:** a call refused because the request changed, is final or is in progress is recorded as `refused`. It doesn't change the request's state, so it can't take a pending request out of the period sum or the approval queue.
-- **Agents:** a request made by an agent (`requester: "agent:<name>"`) must carry `onBehalfOf`, the person it acts for; neither the requester nor that person can approve it.
-- **Called once:** the approvers are called when the request opens, not on every new call to the gate; reminders come from the scheduled job.
+- **Agents:** a request made by an agent (`requester: "agent:<name>"`) must carry `onBehalfOf`, the person it acts for; neither the requester nor that person can approve it, also when a job retries it.
+- **Called once:** the approvers are called when the request opens, after it is recorded, not on every new call to the gate; reminders come from the scheduled job.
 - **Several approvers:** each approval is one `approved` row with one approver, written by `vote`. Only distinct people count, with one of the band's roles, from the same tenant, other than the requester; every role in `required_roles` must be among them. A rejection (`rejected`) closes the request.
-- **Client configuration:** read from the tenant's most recent `governance_config` row. A stored configuration that no longer passes the rules (written without validation, or after the product tightened the floor) fails closed: the gate throws and nothing runs for that tenant. When you change `rules.json`, revalidate every tenant's latest configuration in CI. Saving a new config goes through `validateClientConfig` (unknown fields, unknown actions, bands below the floor or out of order, approval with no approver, a place or channel the product doesn't offer: all refused).
+- **Client configuration:** read from the tenant's most recent `governance_config` row. Every read goes through `validateClientConfig`: a stored configuration that no longer passes (written without validation, or after the product tightened the floor) fails closed, the gate throws and nothing runs for that tenant. When you change `rules.json`, revalidate every tenant's latest configuration in CI. Saving a new config goes through `validateClientConfig` (unknown fields, unknown actions, bands below the floor or out of order, approval with no approver, a place or channel the product doesn't offer: all refused).
 - **Do and inform / the band's informed roles:** the notice goes out after execution, with the result, to each role in `inform`, through the channel and at the time the client chose. A failed notice doesn't undo the action: it becomes an alert.
 - **Approval:** `awaiting_approval` opens the request in the client's `approval.where` and calls each role in `approvers` through the channels the client set for that role (see 1.4).
   - `product`: the **Approvals** screen = the requests whose latest state is `awaiting_approval` or `escalated` (last query above), showing band, amount and how many approvals and which required roles are missing. Approve / Reject buttons.
@@ -883,13 +893,13 @@ Run them against a real Postgres (a test database or an embedded one), not only 
 7. Bands: a value at a band's ceiling stays in it; one cent above falls into the next; a non-integer, empty or text value throws; a config whose last band has a ceiling is refused.
 8. Period: with `per: month`, the sum of the month's requests (allowed, executed, failed or pending) + the request changes the band; requests still waiting for approval count; a rejected one doesn't; the previous month doesn't; the same request isn't counted twice; a refused call (e.g. the same `requestId` with other data) doesn't take a pending request out of the sum or the queue; values that come back from the driver as text are added as numbers.
 9. Several approvers: with `min_approvals: 2`, one approval → still awaiting; the same person can't vote twice in a band; the requester can't vote; two people without a required role → still awaiting; a person who holds the required role and another role counts with the required one; then → `allowed`.
-10. Client config: with no config, the product defaults apply; with a config, its bands and channels apply; a config below `min_level` or the value `floor` (level, number of approvals, required roles, or a `never_do` floor), out of order, with approval and no approver, with an unknown field, with a place or channel the product doesn't offer, or with the reminder after the deadline is refused when saving.
+10. Client config: with no config, the product defaults apply; an invalid config stored without validation makes the gate refuse to run for that tenant; a deadline longer than a year is refused; with a config, its bands and channels apply; a config below `min_level` or the value `floor` (level, number of approvals, required roles, or a `never_do` floor), out of order, with approval and no approver, with an unknown field, with a place or channel the product doesn't offer, or with the reminder after the deadline is refused when saving.
 11. Channels per client: client A calls the CEO by WhatsApp and client B by email, for the same action; a role with no channel of its own uses the client default and then the product default; the badge is always there; the reminder defaults to half the deadline; a client's default doesn't override the product's per-action notice.
-12. Open request: after the client changes the configuration, an open request keeps its band and its deadline; a new request uses the new one; calling again with another amount or other data → `denied`; a `rejected` request returns `denied` and accepts no more votes.
+12. Open request: after the client changes the configuration, an open request keeps its band and its deadline; a new request uses the new one; calling again with another amount, other data or another date → `denied`; a `rejected` request returns `denied` and accepts no more votes; a rejection after the request was allowed or executed is refused, and an executed request keeps counting in the period.
 13. Expiry: before `expire_at` nothing happens; `deny` records `expired` and the gate then returns `denied`; `escalate` records `escalated` from the frozen bands, only the next band's roles can vote, and their approvals make it `allowed`; a fully approved request isn't expired (`complete`); a vote after the deadline is refused.
 14. The same `requestId` executed twice → the second is refused, by the gate and by the unique index; a second run while the first is still in progress → refused.
 15. Tenant B can't read tenant A's decisions or config, can't insert, and can't call `governance_verify` (row-level security and grants).
-16. Approving without a session, with a role outside the band, from another tenant, one's own request (or the request an agent made on one's behalf), twice, or an expired request → refused by `vote` and the endpoint; an agent's request without `onBehalfOf` → refused.
+16. Approving without a session, with a role outside the band, from another tenant, one's own request (or the request an agent made on one's behalf), twice, or an expired request → refused by `vote` and the endpoint; an agent's request without `onBehalfOf` → refused; when a job retries a failed request and it now needs approval, the first requester (and the agent's person) still can't approve it.
 17. `UPDATE`, `DELETE` and `TRUNCATE` on `governance_decisions` and `governance_config` fail.
 18. `governance_verify` returns nothing on an intact log, even with inserts of different actions of the same tenant and ids out of order; it returns the row when one was changed; removing the last row changes `governance_head`, compared with the stored anchor.
 19. A failure in the provider records `failed` and alerts; the failed request still counts in the period; a retry with the same `requestId` goes through the gate again and is placed by the current sum; a failure in the notice doesn't undo the action.
